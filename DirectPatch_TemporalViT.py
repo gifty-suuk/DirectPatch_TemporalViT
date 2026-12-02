@@ -111,7 +111,7 @@ class Config:
 
     # Drive output
     project_folder_name: str = "DirectPatch_TemporalViT_PV"
-    run_folder_name: str = "Seeded_10_15_20min_DirectPatch_v1"
+    run_folder_name: str = "Seeded_10_15_20min_DirectPatch_v1_RGB"
     figure_folder_name: str = "publication_figures"
     figure_dpi: int = 350
 
@@ -220,9 +220,8 @@ TIMES_FILE = locate_times_file(CFG.dataset_root)
 ALL_TIMES = pd.to_datetime(np.load(TIMES_FILE, allow_pickle=True)).to_numpy(dtype="datetime64[ns]")
 print("Timestamp file:", TIMES_FILE)
 
-resize_gray = T.Compose([
+resize_rgb = T.Compose([
     T.Resize((CFG.image_size, CFG.image_size)),
-    T.Grayscale(num_output_channels=1),
     T.PILToTensor(),
 ])
 
@@ -259,13 +258,15 @@ def image_to_uint8(x: Any) -> torch.Tensor:
         x = x.detach().cpu()
         if x.ndim == 2: x = x.unsqueeze(0)
         if x.shape[0] not in (1, 3): x = x.permute(2, 0, 1)
+        if x.is_floating_point() and x.max().item() > 1.0:
+            x = x.round().clamp(0, 255).to(torch.uint8)
         x = T.ToPILImage()(x)
     if not isinstance(x, Image.Image):
         raise TypeError(type(x))
-    return resize_gray(x).to(torch.uint8)
+    return resize_rgb(x.convert("RGB")).to(torch.uint8)
 
 
-cache_tag = f"n{CFG.max_raw_samples or 'all'}_s{CFG.image_size}"
+cache_tag = f"n{CFG.max_raw_samples or 'all'}_s{CFG.image_size}_rgb"
 IMAGE_CACHE = CACHE_DIR / f"images_{cache_tag}.pt"
 POWER_CACHE = CACHE_DIR / f"powers_{cache_tag}.pt"
 TIME_CACHE = CACHE_DIR / f"times_{cache_tag}.npy"
@@ -376,7 +377,7 @@ class PVSequenceDataset(Dataset):
     def __getitem__(self, index: int) -> Dict[str, Any]:
         r = self.records.iloc[index]
         ids = torch.arange(int(r.start), int(r.end) + 1)
-        images = CACHED_IMAGES[ids].float().div(127.5).sub(1.0)  # [T,1,H,W]
+        images = CACHED_IMAGES[ids].float().div(127.5).sub(1.0)  # [T,3,H,W]
         power_raw = CACHED_POWER[ids].float()
         target_raw = CACHED_POWER[int(r.target)].float()
         power = (power_raw - self.power_mean) / self.power_std
@@ -420,7 +421,7 @@ class SharedCNNEncoder(nn.Module):
     def __init__(self):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Conv2d(1, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU(inplace=True), nn.MaxPool2d(2),
+            nn.Conv2d(3, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU(inplace=True), nn.MaxPool2d(2),
             nn.Conv2d(32, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(inplace=True), nn.MaxPool2d(2),
             nn.Conv2d(64, 128, 3, padding=1), nn.BatchNorm2d(128), nn.ReLU(inplace=True),
             nn.AdaptiveAvgPool2d((4, 4)),
@@ -520,7 +521,7 @@ class DirectPatchTemporalViT(nn.Module):
     """
     Pure direct-patch TemporalViT.
 
-    Each grayscale sky image is divided directly into non-overlapping patches.
+    Each RGB sky image is divided directly into non-overlapping patches.
     No CNN or convolutional stem is used in the proposed model. Spatial and
     temporal positional embeddings are added before standard transformer
     encoding. Historical PV kW values are encoded separately and fused with
@@ -555,7 +556,7 @@ class DirectPatchTemporalViT(nn.Module):
         # This convolution is only a mathematically equivalent implementation
         # of non-overlapping linear patch projection; it is not a CNN stem.
         self.patch_embed = nn.Conv2d(
-            1,
+            3,
             CFG.embed_dim,
             kernel_size=p,
             stride=p,
